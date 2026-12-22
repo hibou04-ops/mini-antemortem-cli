@@ -19,6 +19,10 @@ Status markers: `generated`, `source-backed`, `command-backed`,
 | Fixture integrity is checked by SHA-256. | README, release docs | `benchmarks/golden_cases/manifest.sha256` | `python scripts/verify_fixture_integrity.py` | artifact-backed |
 | Disk-verified file:line citations are supported. | README | Not implemented in this package | None | not-claimed |
 | Provider/model superiority is proven. | README | Not implemented | None | not-claimed |
+| Split checks can compare declared sources and preserve positive overlap amid missing declarations. | 0.12.0 notes | `traps.py` | `python -m pytest -q tests/test_source_disjoint.py tests/test_split_guards.py` | source-backed |
+| Row and distinct-text targets use whole components and retain physical records. | README | `catalog_split.py` | `python -m pytest -q tests/test_catalog_split.py tests/test_catalog_objectives.py` | source-backed |
+| The worked example refuses to split a connected catalog. | 0.12.0 notes | `examples/source_split.py` | `python examples/source_split.py` | command-backed |
+| Declared origins are independently verified. | Trust model | Caller-supplied declarations | None | not-claimed |
 
 ## 0.11.0 검증된 추가 계약
 

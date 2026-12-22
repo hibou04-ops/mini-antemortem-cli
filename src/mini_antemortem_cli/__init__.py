@@ -27,11 +27,11 @@ Public API::
 
 Standalone installation requires Pydantic but no calibration engine::
 
-    pip install mini-antemortem-cli
+    pip install mini-antemortem-cli==0.12.0
 
 For integration with the optional calibration engine::
 
-    pip install "mini-antemortem-cli[bridge]"
+    pip install "mini-antemortem-cli[bridge]==0.12.0"
 
 Companion to ``mini-omega-lock`` (empirical preflight). Either can be
 used alone; both compose into the same ``PreflightReport``.
@@ -46,7 +46,7 @@ from mini_antemortem_cli.traps import (
     summarize_findings,
 )
 
-__version__ = "0.11.5"
+__version__ = "0.12.0"
 
 __all__ = [
     "CALIBRATION_TRAPS",

@@ -42,7 +42,7 @@ Current trap IDs:
 
 ## Deterministic / No-Network 경계
 
-Default tests, demo replay, golden cases, fixture integrity, release audit, publish readiness는 provider call과 network 없이 실행되도록 설계되어 있습니다. 패키지는 로컬 파일 또는 inline object만 읽습니다.
+검사와 문자열 조합, 원문 목록 분할은 로컬에서 수행합니다. 사용자가 지정한 생성 함수는 호출자의 권한으로 실행되므로 외부 입력이나 부수 효과가 없는 신뢰할 수 있는 함수를 쓰세요. 배포 준비 단계에서 패키지를 빌드하거나 설치할 때 의존성을 내려받을 수 있습니다.
 
 ## Trap Policy Threshold 경계
 
@@ -50,7 +50,9 @@ Default tests, demo replay, golden cases, fixture integrity, release audit, publ
 
 ## Train/Test Split Caveat
 
-이 패키지는 missing held-out slice와 train/test ID overlap을 잡을 수 있습니다. 하지만 held-out slice가 대표성, 독립성, domain별 충분한 크기를 가진다는 점은 증명하지 않습니다.
+분할 검사는 ID와 입력을 비교합니다. `require_source_disjoint=True`이면 `metadata.source_groups`에 기록한 출처도 확인합니다. 출처가 불완전해도 확인된 겹침은 차단하고, 근거만 부족하면 검토를 요청합니다. 출처 검사에서는 분할 판정에 ID를 표시하지 않지만 다른 판정과 파일 오류에는 이름이나 ID가 포함될 수 있습니다.
+
+[분할 예제](../examples/source_split.py)는 모든 행을 보존합니다. 어떤 크기 단위를 선택해도 유니코드 NFC를 적용하고 공백을 합쳐 같은 본문을 묶습니다. TSV, 고정 폭 레코드, 코드는 먼저 해당 형식을 이해하는 도구로 나누세요. 출처 기록의 정확성, 표본 구성, 유효 표본 수나 통계적 독립성은 보장하지 않습니다. 형식별 비교 방법은 [0.12.0 안내](releases/v0.12.0.md)를 참고하세요.
 
 ## Same-Vendor / Routed-Provider 한계
 
@@ -58,7 +60,7 @@ Default tests, demo replay, golden cases, fixture integrity, release audit, publ
 
 ## Severity 의미
 
-- `blocker`: emit되면 hard stop.
+- `blocker`는 가장 높은 심각도입니다. CLI에서는 지정한 차단 조건이 일치할 때만 실패로 처리합니다.
 - `high`: CI gate와 adaptation-plan discipline에 충분히 강한 signal.
 - `medium`: actionable warning.
 - `low`: informational 또는 clean-path evidence.
@@ -73,8 +75,8 @@ MCP server는 `analytical_preflight`, `list_traps`를 노출합니다. Path inpu
 
 ## Adaptation-Plan Compatibility
 
-Finding은 `omegaprompt.preflight.contracts.AnalyticalFinding` object로 emit됩니다. 이 패키지는 `AdaptationPlan`을 직접 mutate하지 않고, `omegaprompt`가 소비할 수 있는 input을 제공합니다.
+판정은 로컬 `AnalyticalFinding` 객체로 반환합니다. 선택 기능인 `mini_antemortem_cli.bridge.to_omegaprompt_findings`는 설치된 omegaprompt 모델로 JSON 필드를 검증해 변환합니다. 이 패키지가 `AdaptationPlan`을 직접 변경하지는 않습니다.
 
 ## 0.11.0 범위 정정
 
-상태·검증·호환성의 최신 계약은 [upgrade-0.11.0.md](upgrade-0.11.0.md)에 있습니다. 출력 라벨만의 일치는 입력 노출의 증거가 아닙니다. pool 잠재 노출과 명시한 선택의 실제 입력 노출을 구분합니다. paired 재측정은 독립 holdout 일반화가 아니며 내용 충돌·부분 ID 겹침을 면제하지 않습니다.
+[0.11.0 전환 안내](upgrade-0.11.0.md)는 전체 후보에서의 노출 가능성과 선택한 예시의 입력 노출을 구분합니다. 출력 라벨만 같아서는 입력 노출을 입증할 수 없습니다. 같은 사례의 재측정으로 독립 표본에 대한 일반화 성능을 입증할 수 없으며, 내용이 충돌하거나 ID가 일부만 겹치면 차단합니다.

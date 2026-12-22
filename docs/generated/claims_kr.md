@@ -8,9 +8,9 @@
 |---|---|
 | GitHub repository | `hibou04-ops/mini-antemortem-cli` |
 | PyPI distribution | `mini-antemortem-cli` |
-| Install command | `pip install mini-antemortem-cli` |
+| Install command | `pip install mini-antemortem-cli==0.12.0` |
 | Python import package | `mini_antemortem_cli` |
-| Package version | `0.11.5` |
+| Package version | `0.12.0` |
 | 필수 의존성 | `pydantic>=2.6.0` |
 | 선택 bridge 의존성 | `omegaprompt>=1.1.0` |
 | CLI command | `mini-antemortem-cli` |

@@ -44,9 +44,10 @@ Current trap IDs:
 
 ## Deterministic / No-Network Boundary
 
-Default tests, demo replay, golden cases, fixture integrity, release audit, and
-publish readiness are designed to run without provider calls or network access.
-The package reads local files or inline objects only.
+The classifier, literal text recipes and catalog splitter run locally. A custom
+generation callback runs with the caller's privileges. Use a trusted function
+without external inputs or side effects. Building and installing distributions
+may download dependencies, including during publish readiness.
 
 ## Trap Policy Threshold Boundary
 
@@ -56,9 +57,17 @@ changes classification thresholds; it does not change the trap registry.
 
 ## Train/Test Split Caveats
 
-The package can flag a missing held-out slice and train/test ID overlap. It
-cannot prove the held-out slice is representative, independent, or large enough
-for every domain.
+The split check compares IDs and inputs. With `require_source_disjoint=True`
+it also checks declared `metadata.source_groups`. Positive overlap blocks
+even amid incomplete declarations. Incomplete evidence alone requires review.
+The split finding withholds IDs in source mode. Other findings and file
+diagnostics may still contain supplied names or IDs.
+
+The [catalog example](../examples/source_split.py) keeps all physical rows.
+Both sizing units group prose by NFC and folded Unicode whitespace. For TSV,
+fixed-width records and code, use a format-aware partition upstream. The
+splitter cannot verify the origin labels, stratification, effective sample size
+or independence. See [0.12.0](releases/v0.12.0.md) for comparison modes.
 
 ## Same-Vendor And Routed-Provider Limitations
 
@@ -70,7 +79,7 @@ visible to a static config pass.
 
 Severity is a local policy signal:
 
-- `blocker`: hard stop if emitted.
+- `blocker`: strongest finding, enforced only by a matching CLI gate.
 - `high`: strong enough for CI gates and adaptation-plan discipline.
 - `medium`: actionable warning.
 - `low`: informational or clean-path evidence.
@@ -89,10 +98,14 @@ Inline dict/list inputs bypass filesystem reads.
 
 ## Adaptation-Plan Compatibility
 
-Findings are emitted as `omegaprompt.preflight.contracts.AnalyticalFinding`
-objects. This package does not mutate an `AdaptationPlan`; it supplies inputs
-that `omegaprompt` can consume.
+Findings use local `AnalyticalFinding` models. The optional bridge validates
+their JSON fields against the installed omegaprompt models through
+`mini_antemortem_cli.bridge.to_omegaprompt_findings`. This package does not
+mutate an `AdaptationPlan`.
 
-## 0.11.0 범위 정정
+## 0.11.0 scope clarification
 
-상태·검증·호환성의 최신 계약은 [upgrade-0.11.0.md](upgrade-0.11.0.md)에 있습니다. 출력 라벨만의 일치는 입력 노출의 증거가 아닙니다. pool 잠재 노출과 명시한 선택의 실제 입력 노출을 구분합니다. paired 재측정은 독립 holdout 일반화가 아니며 내용 충돌·부분 ID 겹침을 면제하지 않습니다.
+The [0.11.0 upgrade notes](upgrade-0.11.0.md) distinguish potential exposure
+in the example pool from selected inputs. Shared output labels alone do not
+establish input exposure. Paired remeasurement cannot establish generalization
+or excuse conflicting content or partial ID overlap.

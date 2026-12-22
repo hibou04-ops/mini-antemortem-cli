@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mini-antemortem-cli"
-version = "0.11.5"
+version = "0.12.0"
 description = "Analytical preflight for omegaprompt calibration: deterministic classifier over eleven source-backed calibration trap patterns. Emits local AnalyticalFinding records; optional bridge integration with omegaprompt."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -57,6 +57,7 @@ Homepage = "https://github.com/hibou04-ops/mini-antemortem-cli"
 Repository = "https://github.com/hibou04-ops/mini-antemortem-cli"
 "Parent package" = "https://github.com/hibou04-ops/omegaprompt"
 Issues = "https://github.com/hibou04-ops/mini-antemortem-cli/issues"
+"Release notes" = "https://github.com/hibou04-ops/mini-antemortem-cli/blob/v0.12.0/docs/releases/v0.12.0.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mini_antemortem_cli"]
@@ -69,7 +70,9 @@ include = [
     "examples",
     "scripts",
     "tests",
+    ".github/workflows/publish.yml",
     "README.md",
+    "CHANGELOG.md",
     "README.ko.md",
     "README_KR.md",
     "EASY_README.md",

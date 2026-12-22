@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.12.0] - 2026-12-22
+
+[Release notes and migration](docs/releases/v0.12.0.md) · [Offline example](examples/source_split.py)
+
+- Add opt-in split comparison via `check --input-kind` and `analytical_preflight(input_kind=...)`. Keep legacy defaults and few-shot behavior.
+- Surface unsupported comparisons as unresolved, with a versioned note. Explicit paired runs compare references exactly.
+- Check declared origins with `--require-source-disjoint` or `require_source_disjoint=True`. A shared group blocks independent evaluation even when the text changed. Incomplete declarations require review. Paired mode conflicts with this check.
+- Carry source groups through linked batches, local transforms and literal text recipes. Keep inherited metadata separate from other fields that reuse the same dictionary.
+- Add `catalog_split.split_catalog` for prose. Keep source families, derivatives and normalized duplicates together. Target the closest nonempty proper split by physical rows or `unique_text`, with deterministic representative IDs and all rows retained.
+- Reject duplicate JSON keys, non-finite numbers and conflicting mode declarations in format-aware or source-aware CLI checks. The JSON rules cover the datasets, rubric, variants and policy. Reject conflicting source gate filters, including the deprecated `--fail-on-blocker` combined with a different explicit severity. Report unreadable files and oversized policy thresholds as configuration errors.
+- In the same checks, reject control characters and special spaces around dataset rows instead of trimming them. JSON allows only ordinary spaces, tabs and line breaks there. Default runs still trim them.
+- Compare `python-expr` inputs without printing compiler warnings about their text. A valid expression such as `x is 0` stays comparable when Python treats warnings as errors.
+- Require review when a `python-expr` input starts its expression on a later line and indents it there, which Python rejects. Spaces or tabs at the very start, blank lines around the expression and line breaks inside brackets remain valid.
+- Report any input file nested too deeply to decode as a one-line configuration error with exit 2, including in default runs. State that zero examples were selected when the selection is empty but the pool is not.
+- Treat an empty in-memory test dataset as missing when source checks are on. The holdout and sample-size findings no longer describe it as usable evidence.
+- Include the publish workflow used by the packaged tests alongside the changelog in the source distribution. Keep standalone dependencies, optional integrations and manual publication unchanged.
+- Pass the manual release tag to the publish workflow as data, reject anything other than an exact `v1.2.3` form, and check out the full `refs/tags/` name.
+- 분할 입력의 형식을 지정할 수 있습니다. 판독 불가 사례는 보류하고 기본 동작과 예시 노출 규칙은 유지합니다.
+- 출처가 같은 원문과 파생문을 함께 묶습니다. 평가 크기를 실제 행 수와 정규화한 본문 수 중에서 선택할 수 있으며, 대표 ID를 반환해도 중복 행을 삭제하지 않습니다.
+- 출처 검사에서 구 별칭 `--fail-on-blocker`와 다른 `--fail-on-severity` 값을 함께 쓰면 데이터를 읽기 전에 종료 코드 2로 거부합니다. 출처 검사를 쓰지 않을 때는 기존처럼 명시한 심각도가 우선합니다.
+- `python-expr` 비교 중 입력 내용 때문에 생기는 컴파일러 경고를 출력하지 않습니다. 경고를 오류로 처리하는 환경에서도 `x is 0` 같은 올바른 표현식을 비교할 수 있습니다.
+- `python-expr` 입력에서 표현식이 둘째 줄 이후에 시작하면서 들여쓰기되어 있으면 Python 문법에 맞지 않으므로 검토 대상으로 분류합니다. 입력 맨 앞의 공백과 탭, 표현식 앞뒤의 빈 줄, 괄호 안의 줄바꿈은 그대로 허용합니다.
+- 지나치게 깊이 중첩된 입력 파일은 기본 실행에서도 한 줄짜리 설정 오류로 알리고 종료 코드 2를 반환합니다. 예시 후보가 있어도 선택 목록이 비어 있으면 선택한 예시가 0개라고 표시합니다.
+- 출처 검사나 기본값 외 형식을 쓰면 데이터셋, 평가 기준, 프롬프트 후보, 정책 파일 모두에서 중복 JSON 키와 `NaN`, `Infinity`, `1e999`처럼 유한하지 않은 숫자를 거부합니다.
+- 같은 검사에서 데이터셋 행 앞뒤에 일반 공백, 탭, 줄바꿈이 아닌 제어 문자나 특수 공백이 있으면 지우지 않고 거부합니다. 기본 실행에서는 기존처럼 제거합니다.
+- 출처 검사를 켜면 메모리에서 만든 빈 평가용 데이터셋은 데이터가 없는 것으로 봅니다. 평가 데이터 누락과 표본 크기 판정에서도 쓸 수 있는 근거로 설명하지 않습니다.
+- 배포 워크플로는 입력한 태그를 명령이 아닌 데이터로 다룹니다. `v1.2.3` 형식과 정확히 일치하지 않으면 거부하며, 이름이 같은 브랜치와 혼동하지 않도록 `refs/tags/` 전체 경로로 체크아웃합니다.
+
 ## [0.11.3] - 2026-11-03 - PyPI packaging alignment
 
 - Align distribution and runtime versions with the requested v0.11.3 publication target.

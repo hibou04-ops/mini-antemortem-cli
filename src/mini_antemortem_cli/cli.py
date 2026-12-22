@@ -43,7 +43,7 @@ from typing import Sequence
 
 from pydantic import ValidationError
 
-from mini_antemortem_cli._vendor.dataset import Dataset
+from mini_antemortem_cli._vendor.dataset import Dataset, strict_json
 from mini_antemortem_cli._vendor.judge import JudgeRubric
 from mini_antemortem_cli._vendor.params import PromptVariants
 from mini_antemortem_cli._vendor.contracts import AnalyticalFinding, PreflightSeverity
@@ -52,6 +52,7 @@ from mini_antemortem_cli import __version__
 from mini_antemortem_cli._console import write_console
 from mini_antemortem_cli.traps import (
     TrapPolicy,
+    INPUT_KINDS,
     analytical_preflight,
     analytical_traps,
     summarize_findings,
@@ -82,7 +83,21 @@ def _build_parser() -> argparse.ArgumentParser:
     check.add_argument("--target-model", default=None)
     check.add_argument("--judge-provider", required=True)
     check.add_argument("--judge-model", default=None)
-    check.add_argument("--validation-mode", choices=["auto", "paired", "disjoint"], default="auto")
+    check.add_argument(
+        "--input-kind", choices=INPUT_KINDS, action="append",
+        help="Split comparison for both datasets (default: legacy). "
+             "Does not alter few-shot checks.",
+    )
+    check.add_argument(
+        "--validation-mode", choices=["auto", "paired", "disjoint"],
+        action="append", help="Evaluation mode (default: auto).",
+    )
+    check.add_argument(
+        "--require-source-disjoint",
+        action="store_true",
+        help="Also check declared metadata.source_groups in auto or disjoint mode. "
+             "Shared sources block the split and incomplete declarations require review.",
+    )
     check.add_argument("--selected-few-shot-indices", type=int, nargs="*", default=None, help="Actual selected pool indices; omit to inspect potential pool exposure.")
     check.add_argument(
         "--train",
@@ -97,7 +112,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional path to held-out test dataset JSONL.",
     )
     check.add_argument(
-        "--rubric",
+        "--rubric", "--r",  # Keep the original abbreviation despite --require-source-disjoint.
         required=True,
         type=Path,
         help="Path to JudgeRubric JSON.",
@@ -132,6 +147,7 @@ def _build_parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--fail-on-severity",
         choices=["low", "medium", "high", "blocker"],
+        action="append",
         default=None,
         metavar="LEVEL",
         help=(
@@ -142,24 +158,27 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     check.add_argument(
         "--fail-on-label",
+        action="append",
         default=None,
         metavar="LABELS",
         help=(
             "Comma-separated finding labels that trigger non-zero exit when "
             "combined with --fail-on-severity. Default: REAL,UNRESOLVED. "
-            "Set to 'REAL' for stricter gates or 'REAL,NEW,UNRESOLVED' for "
-            "broader coverage."
+            "Set to 'REAL' to exclude unresolved findings or 'REAL,NEW,UNRESOLVED' for "
+            "broader coverage. Source gates require a nonempty selection "
+            "from REAL, GHOST, NEW, UNRESOLVED."
         ),
     )
     check.add_argument(
         "--fail-on-blocker",
         action="store_true",
         help=(
-            "Deprecated alias for `--fail-on-severity blocker --fail-on-label "
-            "REAL,NEW,UNRESOLVED`. As of 0.9.0 the train_test_id_overlap trap "
+            "Deprecated alias for `--fail-on-severity blocker`. "
+            "As of 0.9.0 the train_test_id_overlap trap "
             "emits BLOCKER on exact train/test ID overlap, so this gate now "
             "trips on a real failure. Prefer --fail-on-severity high, which "
-            "catches BLOCKER and HIGH alike."
+            "catches BLOCKER and HIGH alike. With --require-source-disjoint, "
+            "combining it with a different explicit level is an error."
         ),
     )
 
@@ -204,6 +223,14 @@ def _load_variants(path: Path) -> PromptVariants:
     return PromptVariants.model_validate_json(path.read_text(encoding="utf-8"))
 
 
+def _load_rubric_strict(path: Path) -> JudgeRubric:
+    return JudgeRubric.model_validate(strict_json(path.read_text(encoding="utf-8")))
+
+
+def _load_variants_strict(path: Path) -> PromptVariants:
+    return PromptVariants.model_validate(strict_json(path.read_text(encoding="utf-8")))
+
+
 # Exit code 2 == configuration/usage error (matches argparse and
 # docs/cli_exit_codes.md). Distinct from exit 1, which is a policy-gate
 # failure (a finding met --fail-on-severity). A bad input file is not a
@@ -219,10 +246,8 @@ def _load_input(label: str, path: Path, loader):  # type: ignore[no-untyped-def]
     """Run ``loader(path)``; translate load failures into a structured error.
 
     Wraps each on-disk loader so a bad file produces a one-line stderr
-    message naming the file and the error class — not a raw Python
-    traceback. The path is printed exactly as the user supplied it
-    (no ``.resolve()``), so absolute home-directory paths are never
-    leaked into CI logs.
+    message naming the file and the error class. The path is printed as
+    supplied, so use relative paths when sharing diagnostics.
 
     Caught classes (verified empirically against the omegaprompt
     loaders, 2026-06-08):
@@ -235,12 +260,18 @@ def _load_input(label: str, path: Path, loader):  # type: ignore[no-untyped-def]
       ``Dataset.from_jsonl`` (it re-raises both as ``ValueError``).
       ``json.JSONDecodeError`` subclasses ``ValueError``; the isinstance
       ladder labels it first so the message stays specific.
+    - ``RecursionError`` — JSON nested too deeply to decode. The default
+      dataset and rubric loaders let it through to Python callers.
     """
     try:
         return loader(path)
     except FileNotFoundError as exc:
         raise _InputLoadError(
             f"{label} file not found: {path} (FileNotFoundError)"
+        ) from exc
+    except OSError as exc:
+        raise _InputLoadError(
+            f"{label} file could not be read: {path} ({type(exc).__name__})"
         ) from exc
     except json.JSONDecodeError as exc:
         raise _InputLoadError(
@@ -257,6 +288,10 @@ def _load_input(label: str, path: Path, loader):  # type: ignore[no-untyped-def]
         detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
         raise _InputLoadError(
             f"{label} file is malformed or schema-invalid: {path} (ValueError: {detail})"
+        ) from exc
+    except RecursionError as exc:
+        raise _InputLoadError(
+            f"{label} file could not be decoded: {path} (RecursionError: JSON nesting too deep)"
         ) from exc
 
 
@@ -303,17 +338,70 @@ def _format_json(findings: Sequence[AnalyticalFinding]) -> str:
 
 
 def _run_check(args: argparse.Namespace) -> int:
+    # Keep legacy last-value handling, but do not let a repeated option
+    # silently replace a conflicting declaration on an opt-in split.
+    kinds = args.input_kind or ["legacy"]
+    modes = args.validation_mode or ["auto"]
+    strict = args.require_source_disjoint or any(k != "legacy" for k in kinds)
+    if strict and (len(set(kinds)) > 1 or len(set(modes)) > 1):
+        write_console("error: conflicting --input-kind or --validation-mode values.\n",
+                      stream=sys.stderr)
+        return _CONFIG_ERROR_EXIT
+
+    # Resolve the gate before printing a finding. An invalid label filter can
+    # otherwise make a source blocker look successful to the calling process.
+    levels = args.fail_on_severity or (["blocker"] if args.fail_on_blocker else [])
+    min_severity = levels[-1] if levels else None
+    label_set = {"REAL", "UNRESOLVED"}
+    # An explicit level overrides the alias in legacy runs. A source check
+    # counts both as declarations, so neither can silently replace the other.
+    declared = {*levels, "blocker"} if args.fail_on_blocker else set(levels)
+    if args.require_source_disjoint and len(declared) > 1:
+        write_console(
+            "error: conflicting --fail-on-severity or --fail-on-blocker values.\n",
+            stream=sys.stderr,
+        )
+        return _CONFIG_ERROR_EXIT
+    if min_severity is not None and args.fail_on_label:
+        filters = [
+            {s.strip().upper() for s in value.split(",") if s.strip()}
+            for value in args.fail_on_label
+        ]
+        selected = filters[-1]
+        if args.require_source_disjoint and (
+            not selected or not selected <= {"REAL", "GHOST", "NEW", "UNRESOLVED"}
+            or any(labels != selected for labels in filters)
+        ):
+            write_console(
+                "error: --fail-on-label requires one consistent set from REAL,GHOST,NEW,UNRESOLVED.\n",
+                stream=sys.stderr,
+            )
+            return _CONFIG_ERROR_EXIT
+        if args.fail_on_label[-1]:
+            label_set = selected
+
+    # Every file in a strict run follows the same JSON rules. A discarded key or
+    # a NaN weight in the configuration could hide a finding from the gate.
+    def load_dataset(path: Path) -> Dataset:
+        return Dataset.from_jsonl(path, reject_duplicate_keys=strict)
+
+    def load_policy(path: Path) -> TrapPolicy:
+        return TrapPolicy.from_json_file(path, reject_duplicate_keys=strict)
+
+    load_rubric = _load_rubric_strict if strict else JudgeRubric.from_json
+    load_variants = _load_variants_strict if strict else _load_variants
+
     try:
-        train = _load_input("train dataset", args.train, Dataset.from_jsonl)
+        train = _load_input("train dataset", args.train, load_dataset)
         test = (
-            _load_input("test dataset", args.test, Dataset.from_jsonl)
+            _load_input("test dataset", args.test, load_dataset)
             if args.test
             else None
         )
-        rubric = _load_input("rubric", args.rubric, JudgeRubric.from_json)
-        variants = _load_input("variants", args.variants, _load_variants)
+        rubric = _load_input("rubric", args.rubric, load_rubric)
+        variants = _load_input("variants", args.variants, load_variants)
         policy = (
-            _load_input("policy", args.policy, TrapPolicy.from_json_file)
+            _load_input("policy", args.policy, load_policy)
             if args.policy
             else None
         )
@@ -333,7 +421,9 @@ def _run_check(args: argparse.Namespace) -> int:
             variants=variants,
             judge_output_budget=args.judge_output_budget,
             policy=policy,
-            validation_mode=args.validation_mode,
+            validation_mode=modes[-1],
+            require_source_disjoint=args.require_source_disjoint,
+            input_kind=kinds[-1],
             selected_few_shot_indices=args.selected_few_shot_indices,
         )
     except ValueError as exc:
@@ -345,15 +435,7 @@ def _run_check(args: argparse.Namespace) -> int:
     else:
         write_console(_format_text(findings) + "\n")
 
-    # Resolve gate. New flags win over the deprecated --fail-on-blocker.
-    min_severity: str | None = args.fail_on_severity
-    if min_severity is None and args.fail_on_blocker:
-        min_severity = "blocker"
     if min_severity is not None:
-        if args.fail_on_label:
-            label_set = {tok.strip().upper() for tok in args.fail_on_label.split(",") if tok.strip()}
-        else:
-            label_set = {"REAL", "UNRESOLVED"}
         if any(_should_fail(f, min_severity=min_severity, labels=label_set) for f in findings):
             return 1
     return 0

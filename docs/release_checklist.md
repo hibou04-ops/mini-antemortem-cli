@@ -1,7 +1,8 @@
 # Release Checklist
 
-This checklist is no-network unless explicitly stated. It does not publish to
-PyPI, push tags, or create a GitHub release.
+The local checks do not publish. Builds and wheel installation may fetch
+dependencies unless a local package source is configured. The manual steps
+below require release authorization and access to the hosting services.
 
 ## Trusted Publishing Setup
 
@@ -43,8 +44,10 @@ Run these commands before creating a release tag:
 
    ```bash
    python -m pytest -q
+   python examples/source_split.py
    python examples/demo_replay.py
    python scripts/run_golden_cases.py --check
+   python scripts/run_false_positive_audit.py --check
    python scripts/verify_fixture_integrity.py
    ```
 
@@ -65,6 +68,7 @@ Run these commands before creating a release tag:
 
    ```bash
    python scripts/publish_readiness.py --no-network
+   python -m twine check dist/*
    ```
 
 If a required executable or package is missing, scripts must report
@@ -78,20 +82,20 @@ report `ENVIRONMENT_BLOCKED`.
 3. Create an annotated version tag using the `vMAJOR.MINOR.PATCH` format:
 
    ```bash
-   git tag -a v0.10.1 -m "mini-antemortem-cli v0.10.1"
+   git tag -a v0.12.0 -m "mini-antemortem-cli v0.12.0"
    ```
 
 4. Push the tag after required checks and release authorization:
 
    ```bash
-   git push origin v0.10.1
+   git push origin v0.12.0
    ```
 
 5. Tag push alone does not publish. Dispatch the existing workflow from main,
    passing the exact tag; it checks out that tag for verification and build:
 
    ```bash
-   gh workflow run publish.yml --ref main -f release_tag=v0.10.1
+   gh workflow run publish.yml --ref main -f release_tag=v0.12.0
    ```
 6. The `verify-build` job runs deterministic tests, generated claims,
    repository consistency, demo replay, golden cases, fixture integrity,
@@ -102,7 +106,9 @@ report `ENVIRONMENT_BLOCKED`.
    arguments are supplied.
 
 Manual dispatch is the only publish trigger, with an existing tag input.
-The workflow rejects refs that do not match `v*.*.*`.
+The input must be exactly `vMAJOR.MINOR.PATCH` with numeric parts and no
+quotes or spaces. The workflow checks out `refs/tags/<tag>`, so a branch with
+the same name is never built.
 
 ## Rollback / Failure Notes
 

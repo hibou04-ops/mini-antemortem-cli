@@ -2,6 +2,8 @@
 # Copyright (c) 2026 Kyunghoon Gwak
 # Vendored from omegaprompt 27e23788990a1ea951525a401a1cb6a880e83948.
 # Retained local contracts only; see NOTICE for source and modifications.
+# Local addition: opt-in strict decoding, which rejects duplicate keys and
+# non-finite numbers. Other local loaders share it through strict_json.
 """Dataset contract.
 
 A dataset is a list of items, each with a stable ``id``, an ``input`` the
@@ -16,10 +18,43 @@ that reporters and rule-judges may consult (``text`` / ``code`` / ``tool_call``)
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+class _StrictJSONError(ValueError):
+    """Strict decoding refused the document. The message never quotes its content."""
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject repeated keys before the JSON decoder discards earlier evidence."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _StrictJSONError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _finite_number(token: str) -> float:
+    """Reject NaN and Infinity, and literals such as 1e999 that overflow to them."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise _StrictJSONError("non-finite JSON number")
+    return value
+
+
+def strict_json(text: str) -> object:
+    """Decode JSON, rejecting duplicate keys and non-finite numbers at any depth."""
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_object,
+        parse_constant=_finite_number,
+        parse_float=_finite_number,
+    )
 
 
 class DatasetItem(BaseModel):
@@ -42,20 +77,35 @@ class Dataset(BaseModel):
     items: list[DatasetItem]
 
     @classmethod
-    def from_jsonl(cls, path: str | Path) -> Dataset:
+    def from_jsonl(cls, path: str | Path, *, reject_duplicate_keys: bool = False) -> Dataset:
+        """Read JSONL once.
+
+        ``reject_duplicate_keys=True`` selects strict decoding, which also
+        rejects non-finite numbers. Both rules apply at any depth. Around a row
+        it accepts JSON whitespace only. The default also trims other Unicode
+        whitespace.
+        """
+        decode = strict_json if reject_duplicate_keys else json.loads
+        whitespace = " \t\r\n" if reject_duplicate_keys else None
         p = Path(path)
         if not p.exists():
             raise FileNotFoundError(f"Dataset not found: {p}")
         items: list[DatasetItem] = []
         with p.open("r", encoding="utf-8") as fh:
             for lineno, raw in enumerate(fh, start=1):
-                line = raw.strip()
+                line = raw.strip(whitespace)
                 if not line:
                     continue
                 try:
-                    payload = json.loads(line)
+                    payload = decode(line)
+                except _StrictJSONError as exc:
+                    raise ValueError(f"line {lineno} - {exc}") from exc
                 except json.JSONDecodeError as exc:
                     raise ValueError(f"{p}:{lineno} - not valid JSON: {exc.msg}") from exc
+                except RecursionError as exc:
+                    if not reject_duplicate_keys:
+                        raise
+                    raise ValueError(f"line {lineno} - JSON nesting too deep") from exc
                 try:
                     items.append(DatasetItem.model_validate(payload))
                 except Exception as exc:
@@ -64,6 +114,8 @@ class Dataset(BaseModel):
             raise ValueError(f"{p} contained zero items (empty or blank-only lines).")
         ids = [it.id for it in items]
         if len(set(ids)) != len(ids):
+            if reject_duplicate_keys:
+                raise ValueError("Dataset has duplicate ids (values withheld)")
             dupes = sorted({i for i in ids if ids.count(i) > 1})
             raise ValueError(f"{p} has duplicate ids: {dupes}")
         return cls(items=items)

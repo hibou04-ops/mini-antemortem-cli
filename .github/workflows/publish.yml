@@ -24,21 +24,28 @@ jobs:
       - name: Resolve release ref
         id: release-ref
         shell: bash
+        # Pass event data through env so the shell never parses it as code.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            release_tag="${{ inputs.release_tag }}"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            release_tag="${INPUT_TAG}"
           else
-            release_tag="${GITHUB_REF_NAME}"
+            # A branch keeps its refs/heads/ prefix and fails the check below.
+            release_tag="${EVENT_REF#refs/tags/}"
           fi
           if [[ ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release ref must look like v1.2.3; got ${release_tag}" >&2
+            echo "Release tag must look exactly like v1.2.3, without quotes or spaces." >&2
             exit 1
           fi
           echo "release_tag=${release_tag}" >> "${GITHUB_OUTPUT}"
 
       - uses: actions/checkout@v4
         with:
-          ref: ${{ steps.release-ref.outputs.release_tag }}
+          # The full prefix prevents an equally named branch from being built.
+          ref: refs/tags/${{ steps.release-ref.outputs.release_tag }}
           persist-credentials: false
 
       - uses: actions/setup-python@v5

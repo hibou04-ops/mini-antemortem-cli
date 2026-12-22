@@ -18,6 +18,10 @@ Status marker: `generated`, `source-backed`, `command-backed`, `artifact-backed`
 | Fixture integrity는 SHA-256으로 check. | README, release docs | `benchmarks/golden_cases/manifest.sha256` | `python scripts/verify_fixture_integrity.py` | artifact-backed |
 | Disk-verified file:line citation 지원. | README | 이 package에는 없음 | None | not-claimed |
 | Provider/model superiority 증명. | README | 구현하지 않음 | None | not-claimed |
+| 출처가 일부 누락돼도 확인된 공통 출처는 차단합니다. | 0.12.0 안내 | `traps.py` | `python -m pytest -q tests/test_source_disjoint.py tests/test_split_guards.py` | source-backed |
+| 두 크기 단위 모두 묶음을 통째로 배정하고 모든 행을 보존합니다. | README | `catalog_split.py` | `python -m pytest -q tests/test_catalog_split.py tests/test_catalog_objectives.py` | source-backed |
+| 모든 문서가 연결되면 예제의 분할 요청을 거부합니다. | 0.12.0 안내 | `examples/source_split.py` | `python examples/source_split.py` | command-backed |
+| 기록된 출처의 진위를 독립적으로 확인합니다. | 검증 범위 | 호출자가 제공한 정보 | 해당 없음 | not-claimed |
 
 ## 0.11.0 검증된 추가 계약
 

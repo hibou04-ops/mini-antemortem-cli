@@ -14,15 +14,19 @@ the core pipeline can stand alone.
 
 from __future__ import annotations
 
+import ast
 import json
 import math
+import re
 import unicodedata
+import warnings
 from typing import Literal, Sequence
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mini_antemortem_cli._vendor.dataset import Dataset
+from mini_antemortem_cli._vendor.dataset import Dataset, DatasetItem, strict_json
 from mini_antemortem_cli._vendor.judge import JudgeRubric
 from mini_antemortem_cli._vendor.params import PromptVariants
 from mini_antemortem_cli._vendor.contracts import (
@@ -67,7 +71,8 @@ class TrapPolicy:
     - ``small_budget_axis_limit``: number of rubric axes beyond which a
       SMALL judge output budget is at risk of truncation.
     - ``fail_on_missing_test``: whether the no-held-out-slice trap fires
-      when ``test_dataset`` is None (defaults to True).
+      when ``test_dataset`` is None, or empty in a source check
+      (defaults to True).
     - ``check_few_shot_leakage``: whether the few-shot-leakage trap compares
       few-shot example text against held-out dataset items (defaults to
       True). Disable for tasks where few-shot inputs are intentionally
@@ -90,15 +95,23 @@ class TrapPolicy:
                 raise ValueError(f"{name} must be a non-negative integer")
         for name in ("near_duplicate_jaccard", "length_uniform_min_jaccard", "rubric_concentration_threshold"):
             value = getattr(self, name)
-            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+            # Bound arbitrary-size JSON integers before converting to float.
+            if type(value) not in (int, float) or not 0 <= value <= 1 or not math.isfinite(value):
                 raise ValueError(f"{name} must be a finite number in [0, 1]")
         for name in ("fail_on_missing_test", "check_few_shot_leakage"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
 
     @classmethod
-    def from_json_file(cls, path: str | Path) -> "TrapPolicy":
-        body = json.loads(Path(path).read_text(encoding="utf-8"))
+    def from_json_file(
+        cls, path: str | Path, *, reject_duplicate_keys: bool = False
+    ) -> "TrapPolicy":
+        """Read a policy object. The option matches ``Dataset.from_jsonl``."""
+        decode = strict_json if reject_duplicate_keys else json.loads
+        try:
+            body = decode(Path(path).read_text(encoding="utf-8"))
+        except RecursionError as exc:
+            raise ValueError("JSON nesting too deep") from exc
         if not isinstance(body, dict):
             raise ValueError("policy must be a JSON object")
         unknown = sorted(set(body) - set(cls.__dataclass_fields__))
@@ -435,6 +448,8 @@ def _check_sample_power(
     train_size: int,
     test_size: int | None,
     policy: TrapPolicy = _DEFAULT_POLICY,
+    *,
+    empty_test: bool = False,
 ) -> AnalyticalFinding:
     trap = next(t for t in CALIBRATION_TRAPS if t.id == "small_sample_kc4_power")
     total = train_size + (test_size or 0)
@@ -477,7 +492,11 @@ def _check_sample_power(
         trap,
         label="GHOST",
         severity=PreflightSeverity.LOW,
-        note=f"Dataset size {total} adequate for Pearson power.",
+        note=(
+            "The supplied test slice is empty; Pearson check will not execute."
+            if empty_test
+            else f"Dataset size {total} adequate for Pearson power."
+        ),
     )
 
 
@@ -719,9 +738,133 @@ def _check_empty_reference(dataset: Dataset, rubric: JudgeRubric) -> AnalyticalF
     )
 
 
+InputKind = Literal["legacy", "text", "fixed", "tsv", "python-expr"]
+INPUT_KINDS = ("legacy", "text", "fixed", "tsv", "python-expr")
+
+
+def _split_key(value: str, kind: InputKind) -> str | None:
+    """Compare one declared input. None means that comparison is inconclusive."""
+    if kind in ("legacy", "text"):
+        return _normalize_example_field(value) or None
+    if kind in ("fixed", "tsv"):
+        for ending in ("\r\n", "\n", "\r"):
+            if value.endswith(ending):
+                value = value[:-len(ending)]
+                break
+        if not value or "\r" in value or "\n" in value:
+            return None
+        return value
+    if kind != "python-expr" or len(value) > 256:
+        return None
+    try:
+        # Valid text such as ``x is 0`` can warn here. Printing that, or letting
+        # an "error" filter reject it, would change the comparison.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            warnings.simplefilter("ignore", DeprecationWarning)
+            # Like eval(), allow spaces and tabs at the outer edges. Keep line
+            # breaks: removing one would hide invalid indentation after it.
+            tree = ast.parse(value.strip(" \t"), mode="eval")
+            # Parse and check the expression context, never evaluate it.
+            compile(tree, "<split>", "eval", dont_inherit=True)
+        return ast.dump(tree, include_attributes=False)
+    except (SyntaxError, ValueError, OverflowError, RecursionError):
+        return None
+
+
+_SOURCE_GROUP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
+_POSITION_LIMIT = 5
+
+
+def _source_metadata(item: DatasetItem) -> Mapping:
+    # A DatasetItem can be updated after validation. Keep scanning for positive
+    # evidence even if a row has lost its metadata container.
+    meta = getattr(item, "metadata", None)
+    return meta if type(meta) is dict or isinstance(meta, Mapping) else {}
+
+
+def _source_groups(item: DatasetItem) -> tuple[set[str], bool]:
+    """Keep valid evidence even if another element makes this row incomplete."""
+    values = _source_metadata(item).get("source_groups")
+    if type(values) is not list or not values:
+        return set(), False
+    groups: set[str] = set()
+    complete = True
+    for value in values:
+        if type(value) is str and _SOURCE_GROUP.fullmatch(value):
+            groups.add(value)
+        else:
+            complete = False
+    return groups, complete
+
+
+def _with_source_evidence(
+    finding: AnalyticalFinding, train: Dataset, test: Dataset | None
+) -> AnalyticalFinding:
+    train_groups: set[str] = set()
+    incomplete = overlaps = 0
+    incomplete_train: list[int] = []
+    incomplete_test: list[int] = []
+    shared_test: list[int] = []
+    for position, item in enumerate(train.items, 1):
+        groups, complete = _source_groups(item)
+        train_groups.update(groups)
+        if not complete:
+            incomplete += 1
+            if len(incomplete_train) < _POSITION_LIMIT:
+                incomplete_train.append(position)
+    test_items = test.items if test is not None else []
+    for position, item in enumerate(test_items, 1):
+        groups, complete = _source_groups(item)
+        if not complete:
+            incomplete += 1
+            if len(incomplete_test) < _POSITION_LIMIT:
+                incomplete_test.append(position)
+        if not train_groups.isdisjoint(groups):
+            overlaps += 1
+            if len(shared_test) < _POSITION_LIMIT:
+                shared_test.append(position)
+
+    note = (
+        f"{finding.note} [source-v1 scope=declared metadata.source_groups only "
+        f"overlap_test_rows={overlaps} incomplete_rows={incomplete}]"
+    )
+    if overlaps or incomplete:
+        note += (
+            f" [1-based dataset positions, first {_POSITION_LIMIT} per category"
+            f" overlap_test_positions={shared_test}"
+            f" incomplete_train_positions={incomplete_train}"
+            f" incomplete_test_positions={incomplete_test}]"
+        )
+    if incomplete:
+        note += " Some source declarations are missing or invalid."
+    if not train:
+        note += " Empty train split."
+    if not test:
+        note += " Missing or empty test split."
+
+    label, severity = finding.label, finding.severity
+    remedy = finding.remediation
+    if overlaps:
+        label, severity = "REAL", PreflightSeverity.BLOCKER
+        note += " Train and test share declared source groups."
+        remedy = (remedy + " Keep all derivatives of each source in one split.").strip()
+    elif (incomplete or not train or not test) and severity != PreflightSeverity.BLOCKER:
+        label, severity = "UNRESOLVED", PreflightSeverity.HIGH
+        remedy = (remedy + " Supply valid source groups for every row in both splits.").strip()
+    elif label == "GHOST":
+        note += " No shared group found in the supplied declarations."
+    return finding.model_copy(update={
+        "label": label, "severity": severity, "note": note, "remediation": remedy,
+    })
+
+
 def _check_dataset_leakage(
     train_dataset: Dataset, test_dataset: Dataset | None,
     validation_mode: str = "auto",
+    input_kind: InputKind = "legacy",
+    *,
+    require_source_disjoint: bool = False,
 ) -> AnalyticalFinding:
     """Detect train/test ID overlap and duplicate IDs within either slice.
 
@@ -739,29 +882,63 @@ def _check_dataset_leakage(
     test_dupes = sorted({i for i, c in Counter(test_ids).items() if c > 1})
     overlap = sorted(set(train_ids) & set(test_ids))
 
-    if (validation_mode == "paired" and overlap and not train_dupes and not test_dupes
-            and set(train_ids) == set(test_ids)):
-        train_content = {i.id: (_normalize_example_field(i.input), _normalize_example_field(i.reference)) for i in train_dataset.items}
-        test_content = {i.id: (_normalize_example_field(i.input), _normalize_example_field(i.reference)) for i in test_dataset.items}
-        if train_content == test_content:
-            return _finding(trap, label="UNRESOLVED", severity=PreflightSeverity.MEDIUM,
+    test_items = test_dataset.items if test_dataset is not None else []
+    typed = input_kind != "legacy"
+
+    def split_finding(*, note: str, **kwargs) -> AnalyticalFinding:
+        if require_source_disjoint and kwargs["label"] == "GHOST":
+            note = "ID and input checks found no match among the supplied rows."
+        if typed:
+            note += f" [split-v1 input_kind={input_kind}]"
+        finding = _finding(trap, note=note, **kwargs)
+        if require_source_disjoint:
+            return _with_source_evidence(finding, train_dataset, test_dataset)
+        return finding
+
+    def sample_ids(ids: list[str], *, show_more: bool = True) -> str:
+        # An ID may itself be a source name or input. Keep only counts in source mode.
+        if require_source_disjoint:
+            return f"{len(ids)} ID(s) withheld"
+        sample = ", ".join(ids[:5])
+        if show_more and len(ids) > 5:
+            sample += f" (+{len(ids) - 5} more)"
+        return sample
+
+    def key(item: DatasetItem) -> str | None:
+        if typed:
+            metadata = _source_metadata(item) if require_source_disjoint else item.metadata
+            if metadata.get("input_kind", input_kind) != input_kind:
+                return None
+        return _split_key(item.input, input_kind)
+
+    paired = (validation_mode == "paired" and bool(overlap) and not train_dupes and not test_dupes
+              and set(train_ids) == set(test_ids))
+    # An overlapping ID always blocks unless the whole dataset can be paired.
+    if paired:
+        def content(items):
+            return {i.id: (key(i), i.reference if typed else _normalize_example_field(i.reference))
+                    for i in items}
+
+        train_content = content(train_dataset.items)
+        test_content = content(test_items)
+        complete = not typed or all(k is not None for k, _ in train_content.values())
+        if complete and train_content == test_content:
+            return split_finding(label="UNRESOLVED", severity=PreflightSeverity.MEDIUM,
                 note="Paired remeasurement uses the same ids and content. This measures repeated-observation agreement; independent holdout generalisation is not established.",
                 remediation="Use a separate, unused dataset for independent holdout claims.")
     if overlap:
-        sample = ", ".join(overlap[:5])
-        more = f" (+{len(overlap) - 5} more)" if len(overlap) > 5 else ""
+        sample = sample_ids(overlap)
         # H2 (0.9.0): exact train/test ID overlap is the strongest leak —
         # the held-out set is not held out, so KC-4 / per-item correlation
         # reads on a memorised dataset. Emit BLOCKER (was HIGH). Within-slice
         # duplicates below stay MEDIUM. Public severity change; --fail-on-
         # severity high still trips on blocker, so no CI gate regresses.
-        return _finding(
-            trap,
+        return split_finding(
             label="REAL",
             severity=PreflightSeverity.BLOCKER,
             note=(
                 f"{len(overlap)} item id(s) appear in both train and test: "
-                f"{sample}{more}. These ids do not establish independent "
+                f"{sample}. These ids do not establish independent "
                 "holdout observations; inspect content and prior use."
             ),
             remediation=(
@@ -769,40 +946,53 @@ def _check_dataset_leakage(
                 "train) for independent holdout evaluation. Use explicit paired "
                 "mode only for identical-case remeasurement."
             ),
-            cite=f"overlapping ids: {sample}{more}",
+            cite=f"overlapping ids: {sample}",
         )
     # Renaming an id cannot make a seen evaluation input independent.
     # References alone are excluded: shared classification labels are benign.
-    train_inputs = {_normalize_example_field(item.input) for item in train_dataset.items}
-    train_inputs.discard("")
-    content_hits = [item.id for item in (test_dataset.items if test_dataset is not None else [])
-                    if _normalize_example_field(item.input) in train_inputs]
+    train_inputs = {key(i) for i in train_dataset.items}
+    # Also check raw equality in source mode. Blank legacy inputs collapse to
+    # None and must not silently count as evidence of independent examples.
+    check_raw = typed or require_source_disjoint
+    unresolved = check_raw and None in train_inputs
+    train_inputs.discard(None)
+    raw_inputs = {i.input for i in train_dataset.items} if check_raw else set()
+    content_hits = []
+    for item in test_items:
+        normalized = key(item)
+        if normalized in train_inputs or item.input in raw_inputs:
+            content_hits.append(item.id)
+        elif check_raw and normalized is None:
+            unresolved = True
     if content_hits:
-        sample = ", ".join(content_hits[:5])
-        return _finding(trap, label="REAL", severity=PreflightSeverity.BLOCKER,
+        sample = sample_ids(content_hits, show_more=False)
+        return split_finding(label="REAL", severity=PreflightSeverity.BLOCKER,
             note=f"{len(content_hits)} test input(s) duplicate train content despite disjoint ids: {sample}. Independent holdout is not established.",
             remediation="Use evaluation inputs unused during training or selection; changing ids is insufficient.",
             cite=f"content-overlap test ids: {sample}")
+    if unresolved:
+        return split_finding(
+            label="UNRESOLVED", severity=PreflightSeverity.HIGH,
+            note="Input cannot be compared under the declared format or its metadata conflicts.",
+            remediation="Check input_kind and record boundaries before claiming a disjoint split.",
+        )
     if train_dupes or test_dupes:
         all_dupes = (train_dupes or []) + (test_dupes or [])
-        sample = ", ".join(all_dupes[:5])
-        more = f" (+{len(all_dupes) - 5} more)" if len(all_dupes) > 5 else ""
-        return _finding(
-            trap,
+        sample = sample_ids(all_dupes)
+        return split_finding(
             label="REAL",
             severity=PreflightSeverity.MEDIUM,
             note=(
-                f"Duplicate item id(s) within slices: {sample}{more}. "
+                f"Duplicate item id(s) within slices: {sample}. "
                 "Pearson assumes distinct observations; weights duplicates "
                 "twice."
             ),
             remediation="Deduplicate dataset ids before re-running.",
         )
-    return _finding(
-        trap,
+    return split_finding(
         label="GHOST",
         severity=PreflightSeverity.LOW,
-        note=(
+        note="No matching IDs or inputs under the declared comparison. Lineage is unknown." if typed else (
             f"No overlap or duplicates across {len(train_ids)} train + "
             f"{len(test_ids)} test ids."
         ),
@@ -920,7 +1110,10 @@ def _check_few_shot_leakage(
         )
 
     examples = list(variants.few_shot_examples or [])
-    scope = "candidate pool (selection not supplied; potential exposure)"
+    empty_note = "No few-shot examples in variants; no leakage path."
+    if examples:
+        empty_note = f"0 of {len(examples)} few-shot example(s) selected; no selected input to compare."
+    scope ="candidate pool (selection not supplied; potential exposure)"
     if selected_few_shot_indices is not None:
         if any(type(i) is not int or i < 0 or i >= len(examples) for i in selected_few_shot_indices):
             raise ValueError("selected_few_shot_indices must contain valid non-negative pool indices")
@@ -931,7 +1124,7 @@ def _check_few_shot_leakage(
             trap,
             label="GHOST",
             severity=PreflightSeverity.LOW,
-            note="No few-shot examples in variants; no leakage path.",
+            note=empty_note,
         )
 
     # Input exposure is evidence of leakage risk. A shared output label
@@ -1047,18 +1240,25 @@ def _check_rubric_dead_weight(rubric: JudgeRubric) -> AnalyticalFinding:
     )
 
 
-def _check_no_held_out(has_test_slice: bool, policy: TrapPolicy = _DEFAULT_POLICY) -> AnalyticalFinding:
+def _check_no_held_out(
+    has_test_slice: bool,
+    policy: TrapPolicy = _DEFAULT_POLICY,
+    *,
+    empty_test: bool = False,
+) -> AnalyticalFinding:
     trap = next(t for t in CALIBRATION_TRAPS if t.id == "no_held_out_slice")
-    if not has_test_slice and not policy.fail_on_missing_test:
+    missing = empty_test or not has_test_slice
+    if missing and not policy.fail_on_missing_test:
         return _finding(trap, label="GHOST", severity=PreflightSeverity.LOW,
             note="Missing-test check disabled via policy; independent holdout remains unmeasured.")
-    if not has_test_slice:
+    if missing:
+        reason = "The supplied test slice is empty." if empty_test else "No --test slice was provided."
         return _finding(
             trap,
             label="REAL",
             severity=PreflightSeverity.HIGH,
             note=(
-                "No --test slice was provided. Walk-forward validation will not run "
+                f"{reason} Walk-forward validation will not run "
                 "and the artifact's ship recommendation will be HOLD regardless of "
                 "training fitness."
             ),
@@ -1085,7 +1285,9 @@ def analytical_preflight(
     judge_output_budget: str = "small",
     policy: TrapPolicy | None = None,
     validation_mode: Literal["auto", "paired", "disjoint"] = "auto",
+    input_kind: InputKind = "legacy",
     selected_few_shot_indices: Sequence[int] | None = None,
+    require_source_disjoint: bool = False,
 ) -> list[AnalyticalFinding]:
     """Run analytical preflight checks and return one finding per trap.
 
@@ -1093,6 +1295,11 @@ def analytical_preflight(
     returned list is stable (same order as :data:`CALIBRATION_TRAPS`).
 
     Args:
+        input_kind: Split comparison for both datasets. The default retains
+            the original whitespace folding. This never changes few-shot matching.
+        require_source_disjoint: In auto or disjoint mode, also check declared
+            metadata.source_groups. Missing evidence requires review, and an
+            empty test dataset counts as missing.
         policy: Optional :class:`TrapPolicy` overriding default thresholds
             (test size cutoffs, near-duplicate Jaccard, rubric concentration
             limit, etc.). When ``None`` the package defaults are used.
@@ -1102,20 +1309,35 @@ def analytical_preflight(
     """
     if validation_mode not in ("auto", "paired", "disjoint"):
         raise ValueError("validation_mode must be auto, paired, or disjoint")
+    if type(require_source_disjoint) is not bool:
+        raise ValueError("require_source_disjoint must be a boolean")
+    if require_source_disjoint and validation_mode == "paired":
+        raise ValueError("require_source_disjoint is incompatible with paired validation")
+    if input_kind not in INPUT_KINDS:
+        raise ValueError(f"input_kind must be one of {INPUT_KINDS}")
     pol = policy or _DEFAULT_POLICY
+    test_size = len(test_dataset) if test_dataset is not None else None
+    # Without a source check, an empty in-memory dataset keeps its earlier findings.
+    empty_test = require_source_disjoint and test_size == 0
     findings: list[AnalyticalFinding] = [
         _check_self_agreement(target_provider, target_model, judge_provider, judge_model),
         _check_sample_power(
             train_size=len(train_dataset),
-            test_size=len(test_dataset) if test_dataset is not None else None,
+            test_size=test_size,
             policy=pol,
+            empty_test=empty_test,
         ),
         _check_variants_homogeneity(variants, policy=pol),
         _check_rubric_concentration(rubric, policy=pol),
         _check_judge_budget(rubric, judge_output_budget, policy=pol),
         _check_empty_reference(train_dataset, rubric),
-        _check_no_held_out(has_test_slice=test_dataset is not None, policy=pol),
-        _check_dataset_leakage(train_dataset, test_dataset, validation_mode),
+        _check_no_held_out(
+            has_test_slice=test_dataset is not None, policy=pol, empty_test=empty_test
+        ),
+        _check_dataset_leakage(
+            train_dataset, test_dataset, validation_mode, input_kind,
+            require_source_disjoint=require_source_disjoint,
+        ),
         _check_routed_provider(target_provider, judge_provider),
         _check_few_shot_leakage(variants, train_dataset, test_dataset, policy=pol, selected_few_shot_indices=selected_few_shot_indices),
         _check_rubric_dead_weight(rubric),

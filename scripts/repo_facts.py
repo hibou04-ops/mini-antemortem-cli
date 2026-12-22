@@ -160,7 +160,7 @@ def project_facts(root: Path = ROOT) -> RepoFacts:
     return RepoFacts(
         repository_name=repository_name,
         distribution_name=distribution_name,
-        install_command=f"pip install {distribution_name}",
+        install_command=f"pip install {distribution_name}=={project['version']}",
         import_package=import_package,
         version=project["version"],
         cli_command="mini-antemortem-cli",

@@ -1,5 +1,12 @@
 # Examples
 
+## 출처별로 평가 데이터 나누기
+
+패키지 설치 후 소스 최상위에서 `python examples/source_split.py`를 실행하세요.
+[예제 코드](../examples/source_split.py)는 두 가지 크기 단위로 분할한 결과를 비교하고,
+마지막 두 묶음까지 연결하면 분할이 거부되는지 확인합니다.
+[0.12.0 안내](releases/v0.12.0.md)에서는 문장을 고친 뒤 기존 분할을 검사하는 방법도 볼 수 있습니다.
+
 ## Deterministic Demo Replay
 
 ```bash

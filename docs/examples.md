@@ -1,5 +1,13 @@
 # Examples
 
+## Source-disjoint evaluation
+
+Install the package and run `python examples/source_split.py` from the
+source root. [The script](../examples/source_split.py) checks two choices
+of sizing unit, then verifies that joining the last two components makes
+the split impossible. The [0.12.0 guide](releases/v0.12.0.md) also shows
+how to check an existing split after rewriting a question.
+
 ## Deterministic Demo Replay
 
 ```bash
